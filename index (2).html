@@ -1,0 +1,469 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>YgMeet</title>
+<style>
+  :root { --bg: #08323b; --tile: #0f4a56; --glow: #2cf0c8; --live: #e5383b; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: #fff;
+               font-family: Arial, sans-serif; overflow: hidden; }
+  #app { display: flex; flex-direction: column; height: 100%; padding: 10px; gap: 10px; }
+  #main { flex: 1; min-height: 0; }
+  #thumbs { height: 22%; min-height: 80px; display: flex; gap: 8px; }
+  #thumbs .tile { flex: 1; min-width: 0; }
+
+  .tile { position: relative; width: 100%; height: 100%; background: var(--tile);
+          border: 2px solid rgba(44,240,200,.35); border-radius: 16px; overflow: hidden;
+          visibility: hidden; transition: box-shadow .2s, border-color .2s; }
+  .tile.big { border-radius: 22px; }
+  .tile.speaking { border-color: var(--glow);
+                   box-shadow: 0 0 14px 3px rgba(44,240,200,.75), inset 0 0 12px rgba(44,240,200,.35); }
+  .tile video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  .avatar { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; }
+  .avatar .circle { border-radius: 50%; display: flex; align-items: center; justify-content: center;
+                    font-weight: bold; color: #fff; background-size: cover; background-position: center;
+                    width: 34%; aspect-ratio: 1 / 1; font-size: 28px; }
+  .big .avatar .circle { width: 45%; font-size: 56px; }
+  .label { position: absolute; left: 50%; top: 8px; transform: translateX(-50%);
+           max-width: 90%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+           background: rgba(0,0,0,.55); border: 1px solid rgba(44,240,200,.5);
+           padding: 3px 10px; border-radius: 14px; font-size: 12px; z-index: 2; }
+  .big .label { font-size: 15px; padding: 5px 14px; top: 14px; }
+
+  /* Live translation: caption box at the bottom of the big tile */
+  .subtitle { position: absolute; left: 10px; right: 10px; bottom: 10px; z-index: 2; display: none; }
+  .subtitle.on { display: block; }
+  .thead { display: flex; justify-content: space-between; align-items: center; gap: 8px;
+           font-size: 11px; margin-bottom: 4px; }
+  .thead .tag { background: var(--live); border-radius: 8px; padding: 2px 8px; font-weight: bold; }
+  .thead .trial { background: rgba(0,0,0,.65); border-radius: 8px; padding: 2px 8px; }
+  .ttext { background: rgba(0,0,0,.65); border-radius: 12px; padding: 8px 12px;
+           font-size: 15px; line-height: 1.3; max-height: 5.2em; overflow: hidden; }
+  .ttext:empty { display: none; }
+
+  /* LIVE badge */
+  #live { position: fixed; top: 16px; left: 18px; z-index: 7; display: none; align-items: center; gap: 6px;
+          background: rgba(0,0,0,.6); border-radius: 12px; padding: 3px 9px; font-size: 12px; font-weight: bold; }
+  #live.on { display: flex; }
+  #live i { width: 8px; height: 8px; border-radius: 50%; background: var(--live); animation: pulse 1.6s infinite; }
+  #live span { font-weight: normal; opacity: .85; }
+  @keyframes pulse { 50% { opacity: .3; } }
+  @media (prefers-reduced-motion: reduce) { #live i { animation: none; } }
+
+  #status { position: fixed; top: 8px; left: 8px; right: 8px; text-align: center; font-size: 14px;
+            background: rgba(0,0,0,.65); padding: 6px; border-radius: 8px; z-index: 5; }
+  #status.hidden { display: none; }
+  #audios { display: none; }
+</style>
+</head>
+<body>
+<div id="status">Connecting...</div>
+<div id="live"><i></i>LIVE <span id="pcount">0</span></div>
+<div id="app">
+  <div id="main"></div>
+  <div id="thumbs"></div>
+</div>
+<div id="audios"></div>
+
+<script type="module">
+  import { StreamVideoClient } from "https://esm.sh/@stream-io/video-client";
+
+  // ===== SETTINGS =====
+  const API_KEY = "w9sauj43w6ru";                     // from your Stream dashboard (API keys)
+  const DEFAULT_CALL_TYPE = "default";
+  const TRANSLATE_URL = "https://ygmeettranslater.yougudmeet.workers.dev/";
+  const FREE_TRIAL_SECONDS = 600;                     // Free plan: 10 minutes of translation in total
+  // ====================
+
+  // Link options (set by Kodular):  ?room=ID&name=NAME&photo=URL&plan=free|pro|premium|ultra|ultramax&lang=sw
+  const params = new URLSearchParams(location.search);
+  const room = (params.get("room") || "test-room").replace(/[^a-zA-Z0-9_-]/g, "_");
+  const name = params.get("name") || "Guest";
+  const photo = params.get("photo") || "";
+  const CALL_TYPE = params.get("type") || DEFAULT_CALL_TYPE;
+  const PLAN = (params.get("plan") || "free").toLowerCase();   // no plan in the link = Free
+  const userId = params.get("id") ||
+    (name.replace(/[^a-zA-Z0-9_-]/g, "_") + "_" + Math.floor(Math.random() * 9000 + 1000));
+
+  const statusEl = document.getElementById("status");
+  const liveEl = document.getElementById("live");
+  const pcount = document.getElementById("pcount");
+  const mainBox = document.getElementById("main");
+  const thumbsBox = document.getElementById("thumbs");
+  const audiosBox = document.getElementById("audios");
+
+  function setStatus(msg, hide) {
+    statusEl.textContent = msg;
+    statusEl.classList.toggle("hidden", !!hide);
+  }
+  let hideTimer = null;
+  function notify(msg) {
+    setStatus(msg, false);
+    clearTimeout(hideTimer);
+    hideTimer = setTimeout(() => statusEl.classList.add("hidden"), 4500);
+  }
+  const shownOnce = new Set();
+  function notifyOnce(msg) { if (!shownOnce.has(msg)) { shownOnce.add(msg); notify(msg); } }
+
+  // TEST ONLY: unsigned dev token. Works only when "Disable Auth Checks" is ON in the Stream dashboard.
+  // Before a public launch, replace this with a real token created by the Cloudflare Worker.
+  function b64url(s) {
+    return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+  function devToken(id) {
+    return "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9." +
+           b64url(JSON.stringify({ user_id: id })) + ".devtoken";
+  }
+  const token = params.get("token") || devToken(userId);
+
+  let client, call;
+
+  // ---------- Avatar helpers ----------
+  function initials(n) {
+    const parts = (n || "?").trim().split(/\s+/).slice(0, 2);
+    return parts.map(w => (w[0] || "").toUpperCase()).join("") || "?";
+  }
+  function colorFor(s) {
+    let h = 0;
+    for (const c of String(s)) h = (h * 31 + c.charCodeAt(0)) % 360;
+    return "hsl(" + h + ",45%,38%)";
+  }
+
+  // ---------- Slots: 1 big + 3 thumbnails (only 4 videos are ever shown) ----------
+  function makeSlot(container, big) {
+    const el = document.createElement("div");
+    el.className = "tile" + (big ? " big" : "");
+    const video = document.createElement("video");
+    video.autoplay = true;
+    video.playsInline = true;
+    video.muted = true;                 // sound is played by separate <audio> elements
+    const avatar = document.createElement("div");
+    avatar.className = "avatar";
+    const circle = document.createElement("div");
+    circle.className = "circle";
+    avatar.appendChild(circle);
+    const label = document.createElement("div");
+    label.className = "label";
+    el.append(video, avatar, label);
+    if (big) {
+      const sub = document.createElement("div");
+      sub.className = "subtitle";
+      sub.innerHTML = '<div class="thead"><span class="tag"></span><span class="trial"></span></div>' +
+                      '<div class="ttext"></div>';
+      el.append(sub);
+    }
+    container.appendChild(el);
+    return { el, video, avatar, circle, label, sid: null, unbind: null };
+  }
+
+  const mainSlot = makeSlot(mainBox, true);
+  const subBox = mainSlot.el.querySelector(".subtitle");
+  const tagEl = mainSlot.el.querySelector(".tag");
+  const trialEl = mainSlot.el.querySelector(".trial");
+  const capText = mainSlot.el.querySelector(".ttext");
+  const thumbSlots = [0, 1, 2].map(() => makeSlot(thumbsBox, false));
+
+  function hasVideo(p) {
+    // TrackType.VIDEO === 2
+    return !!(p.publishedTracks && p.publishedTracks.includes(2));
+  }
+
+  function assign(slot, p) {
+    if (slot.sid !== p.sessionId) {
+      if (slot.unbind) { slot.unbind(); slot.unbind = null; }
+      slot.sid = p.sessionId;
+      const u = call.bindVideoElement(slot.video, p.sessionId, "videoTrack");
+      slot.unbind = typeof u === "function" ? u : null;
+    }
+    const display = p.name || p.userId || "?";
+    const v = hasVideo(p);
+    slot.el.style.visibility = "visible";
+    slot.video.style.display = v ? "block" : "none";
+    slot.avatar.style.display = v ? "none" : "flex";
+    slot.circle.textContent = p.image ? "" : initials(display);
+    slot.circle.style.backgroundColor = colorFor(p.userId || display);
+    slot.circle.style.backgroundImage = p.image ? "url('" + p.image + "')" : "none";
+    const speaking = !!p.isSpeaking;
+    slot.el.classList.toggle("speaking", speaking);
+    slot.label.textContent = (speaking && slot === mainSlot) ? display + " \u2014 Speaking" : display;
+  }
+
+  function clearSlot(slot) {
+    if (slot.unbind) { slot.unbind(); slot.unbind = null; }
+    slot.sid = null;
+    slot.el.style.visibility = "hidden";
+    slot.el.classList.remove("speaking");
+  }
+
+  // ---------- Audio for everyone (remote), independent of the 4 video slots ----------
+  const audios = new Map();
+  function syncAudio(list) {
+    const seen = new Set();
+    for (const p of list) {
+      if (p.isLocalParticipant) continue;
+      seen.add(p.sessionId);
+      if (!audios.has(p.sessionId)) {
+        const a = document.createElement("audio");
+        a.autoplay = true;
+        audiosBox.appendChild(a);
+        const u = call.bindAudioElement(a, p.sessionId);
+        audios.set(p.sessionId, { a, unbind: typeof u === "function" ? u : null });
+      }
+    }
+    for (const [sid, x] of audios) {
+      if (!seen.has(sid)) {
+        if (x.unbind) x.unbind();
+        x.a.remove();
+        audios.delete(sid);
+      }
+    }
+  }
+
+  // ---------- Who is shown where ----------
+  const lastSpoke = new Map();
+  let mainSid = null;
+
+  function refresh(list) {
+    const now = Date.now();
+    for (const p of list) if (p.isSpeaking) lastSpoke.set(p.sessionId, now);
+    const spoke = p => lastSpoke.get(p.sessionId) || 0;
+
+    pcount.textContent = String(list.length);
+    liveEl.classList.add("on");
+    syncAudio(list);
+
+    const bySid = new Map(list.map(p => [p.sessionId, p]));
+    const remotes = list.filter(p => !p.isLocalParticipant).sort((a, b) => spoke(b) - spoke(a));
+    const local = list.find(p => p.isLocalParticipant);
+
+    const dom = list.find(p => p.isDominantSpeaker);
+    if (dom) {
+      mainSid = dom.sessionId;
+    } else {
+      const cur = bySid.get(mainSid);
+      if (!cur || (cur.isLocalParticipant && remotes.length)) {
+        mainSid = remotes.length ? remotes[0].sessionId : (local ? local.sessionId : null);
+      }
+    }
+
+    const mainP = bySid.get(mainSid);
+    if (mainP) assign(mainSlot, mainP); else clearSlot(mainSlot);
+
+    const others = list.filter(p => p.sessionId !== mainSid)
+      .sort((a, b) => spoke(b) - spoke(a) || (b.isLocalParticipant ? 1 : 0) - (a.isLocalParticipant ? 1 : 0));
+    thumbSlots.forEach((slot, i) => {
+      if (others[i]) assign(slot, others[i]); else clearSlot(slot);
+    });
+  }
+
+  // ---------- Live translation ----------
+  // Everyone picks their own language (setLanguage). With translation ON you send your own speech
+  // as short captions to the call and read everybody else's captions in your language.
+  let myLang = (params.get("lang") || "en").toLowerCase();
+  let transOn = false;
+  let voiceOn = false;
+  let trialLeft = FREE_TRIAL_SECONDS;
+  let trialTimer = null;
+  let capTimer = null;
+  let rec = null;
+  let recBlocked = false;
+  const cache = new Map();
+
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const SR_LANG = { en: "en-US", sw: "sw-KE", zu: "zu-ZA", af: "af-ZA", am: "am-ET", fr: "fr-FR",
+                    es: "es-ES", pt: "pt-PT", ar: "ar-SA", de: "de-DE", it: "it-IT", hi: "hi-IN",
+                    zh: "zh-CN", ja: "ja-JP", ko: "ko-KR", ru: "ru-RU" };
+
+  function fmt(s) {
+    const m = Math.floor(s / 60), r = s % 60;
+    return m + ":" + (r < 10 ? "0" : "") + r;
+  }
+  function updateLabel() {
+    tagEl.textContent = "LIVE translation (" + myLang.toUpperCase() + ")";
+    if (PLAN === "free") {
+      trialEl.style.display = "";
+      trialEl.textContent = "Free trial " + fmt(Math.max(trialLeft, 0)) + " left";
+    } else {
+      trialEl.style.display = "none";
+    }
+  }
+
+  async function translate(text, from, to) {
+    if (from === to) return text;
+    const key = from + ">" + to + ">" + text;
+    if (cache.has(key)) return cache.get(key);
+    const url = TRANSLATE_URL + "?text=" + encodeURIComponent(text) +
+                "&from=" + encodeURIComponent(from) + "&to=" + encodeURIComponent(to);
+    const r = await fetch(url);
+    const j = await r.json();
+    if (!j || !j.translated) throw new Error((j && j.error) || "translation failed");
+    cache.set(key, j.translated);
+    return j.translated;
+  }
+
+  function showCaption(who, text) {
+    capText.textContent = who + ": " + text;
+    clearTimeout(capTimer);
+    capTimer = setTimeout(() => { capText.textContent = ""; }, 7000);
+  }
+
+  function speak(text, lang) {
+    if (!voiceOn || !window.speechSynthesis) return;
+    try {
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = SR_LANG[lang] || lang;
+      window.speechSynthesis.speak(u);
+    } catch (e) { console.warn(e); }
+  }
+
+  async function onCaption(d) {
+    if (!transOn || !d || !d.text || d.id === userId) return;
+    const from = String(d.lang || "en").toLowerCase();
+    try {
+      const t = await translate(String(d.text), from, myLang);
+      showCaption(d.name || "Guest", t);
+      speak(t, myLang);
+    } catch (e) {
+      showCaption(d.name || "Guest", d.text);
+      notifyOnce("Can't translate " + from.toUpperCase() + " to " + myLang.toUpperCase() + " yet. Showing the original.");
+    }
+  }
+
+  function micIsOn() {
+    try { return call.microphone.state.status !== "disabled"; } catch (e) { return true; }
+  }
+
+  // Your own speech goes in here: from the browser (below) or from Kodular: sendSpeech('text')
+  window.sendSpeech = async (text) => {
+    text = String(text || "").trim().slice(0, 300);
+    if (!transOn || !text || !call || !micIsOn()) return;
+    showCaption("You", text);
+    try {
+      await call.sendCustomEvent({ type: "caption", text, lang: myLang, name, id: userId });
+    } catch (e) { console.warn(e); }
+  };
+
+  function startRec() {
+    if (!SR || rec || recBlocked) return;
+    try {
+      rec = new SR();
+      rec.continuous = true;
+      rec.interimResults = false;
+      rec.lang = SR_LANG[myLang] || myLang;
+      rec.onresult = (e) => {
+        if (window.speechSynthesis && window.speechSynthesis.speaking) return;   // ignore our own voice output
+        for (let i = e.resultIndex; i < e.results.length; i++) {
+          if (e.results[i].isFinal) window.sendSpeech(e.results[i][0].transcript);
+        }
+      };
+      rec.onerror = (ev) => {
+        if (ev.error === "not-allowed" || ev.error === "service-not-allowed") {
+          recBlocked = true;
+          notify("Speech capture is blocked here. You will still see other people's captions.");
+        }
+      };
+      rec.onend = () => { rec = null; if (transOn && !recBlocked) setTimeout(startRec, 400); };
+      rec.start();
+    } catch (e) { rec = null; console.warn(e); }
+  }
+  function stopRec() {
+    if (!rec) return;
+    const r = rec;
+    rec = null;
+    r.onend = null;
+    try { r.stop(); } catch (e) { /* ignore */ }
+  }
+
+  function startTranslation() {
+    if (PLAN === "free" && trialLeft <= 0) {
+      notify("Your 10 free translation minutes are used up. Upgrade to keep using it.");
+      return;
+    }
+    transOn = true;
+    recBlocked = false;
+    subBox.classList.add("on");
+    updateLabel();
+    if (PLAN === "free") {
+      clearInterval(trialTimer);
+      trialTimer = setInterval(() => {
+        trialLeft--;
+        updateLabel();
+        if (trialLeft <= 0) {
+          stopTranslation();
+          notify("Your 10 free translation minutes are used up. Upgrade to keep using it.");
+        }
+      }, 1000);
+    }
+    if (SR) startRec();
+    else notifyOnce("Live translation is on. Speech capture isn't available here, so you will see other people's captions.");
+  }
+  function stopTranslation() {
+    transOn = false;
+    clearInterval(trialTimer);
+    stopRec();
+    if (window.speechSynthesis) window.speechSynthesis.cancel();
+    clearTimeout(capTimer);
+    capText.textContent = "";
+    subBox.classList.remove("on");
+  }
+
+  // ===== Functions for the Kodular buttons =====
+  window.toggleTranslation = () => { if (transOn) stopTranslation(); else startTranslation(); return transOn; };
+  window.setLanguage = (code) => {
+    code = String(code || "").trim().toLowerCase();
+    if (!/^[a-z]{2,3}$/.test(code)) return;
+    myLang = code;
+    updateLabel();
+    if (transOn) { stopRec(); setTimeout(startRec, 300); }
+  };
+  window.setVoice = (on) => {
+    if (on && PLAN === "pro") { notify("Voice translation is available on Premium and above."); return false; }
+    voiceOn = !!on;
+    if (!voiceOn && window.speechSynthesis) window.speechSynthesis.cancel();
+    return voiceOn;
+  };
+  window.getTrialLeft = () => trialLeft;
+
+  window.toggleMic = async () => {
+    try { await call.microphone.toggle(); } catch (e) { setStatus("Mic: " + e.message); }
+  };
+  window.toggleCamera = async () => {
+    try { await call.camera.toggle(); } catch (e) { setStatus("Camera: " + e.message); }
+  };
+  window.flipCamera = async () => {
+    try { await call.camera.flip(); } catch (e) { setStatus("Flip: " + e.message); }
+  };
+  window.leaveCall = async () => {
+    stopTranslation();
+    try { await call.leave(); await client.disconnectUser(); } catch (e) { console.warn(e); }
+    liveEl.classList.remove("on");
+    setStatus("You left the meeting");
+  };
+
+  async function start() {
+    try {
+      client = new StreamVideoClient({
+        apiKey: API_KEY,
+        user: photo ? { id: userId, name, image: photo } : { id: userId, name },
+        token
+      });
+      call = client.call(CALL_TYPE, room);
+      call.state.participants$.subscribe(refresh);
+      call.on("custom", (ev) => onCaption(ev && ev.custom));
+      await call.join({ create: true });
+      try { await call.camera.enable(); } catch (e) { console.warn("camera", e); }
+      try { await call.microphone.enable(); } catch (e) { console.warn("mic", e); }
+      updateLabel();
+      notify("You're in the meeting");
+    } catch (e) {
+      console.error(e);
+      setStatus("Error: " + (e && e.message ? e.message : e));
+    }
+  }
+
+  start();
+</script>
+</body>
+</html>
